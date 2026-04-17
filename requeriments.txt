@@ -1,0 +1,5 @@
+# AirPlane Ground Control Station — Python dependencies
+# Install with: pip install -r requirements.txt
+
+dearpygui>=1.11.0      # GPU-accelerated immediate-mode GUI (OpenGL)
+pyserial>=3.5          # Serial fallback (optional, not used by default)

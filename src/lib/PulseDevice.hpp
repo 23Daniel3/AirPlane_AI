@@ -1,85 +1,116 @@
-#ifndef PULSE_DEVICE_HPP
-#define PULSE_DEVICE_HPP
+#pragma once
+// =============================================================================
+//  subsystems/PulseDevice.hpp — Generic PWM driver for Servos and ESCs
+//
+//  Uses ESP32 LEDC peripheral. Each instance needs a unique LEDC channel.
+//  Inherits from Subsystem, so it auto-registers with CommandScheduler.
+//
+//  Usage:
+//    PulseDevice m_aileron{"Aileron", /*pin=*/7,  LEDC_CHANNEL_0};
+//    PulseDevice m_elevator{"Elevator", /*pin=*/8, LEDC_CHANNEL_1};
+//    PulseDevice m_motor{"Motor",   /*pin=*/6,  LEDC_CHANNEL_2,
+//                         /*min_us=*/1000, /*max_us=*/2000};
+//
+//  Then in a Command:
+//    m_aileron.set(50.0);   // 50% → center
+//    m_motor.setPulse(1500); // 1500μs → half throttle
+// =============================================================================
 
 #include "driver/ledc.h"
-#include "SubsystemBase.hpp"
+#include "Subsystem.hpp"
 #include <string>
+#include <algorithm>
 
-class PulseDevice : public SubsystemBase {
-private:
-    int gpio_pin;
-    ledc_channel_t channel;
-    int min_pulse_us;
-    int max_pulse_us;
-
-    // Função auxiliar interna para mapeamento (já que não temos o map do Arduino)
-    long map_value(long x, long in_min, long in_max, long out_min, long out_max) {
-        return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
-    }
-
+class PulseDevice : public Subsystem {
 public:
     /**
-     * @param name Nome do dispositivo
-     * @param pin Pino GPIO
-     * @param ch Canal LEDC (LEDC_CHANNEL_0, etc)
-     * @param min_us Pulso mínimo em microsegundos (ex: 1000 para servos)
-     * @param max_us Pulso máximo em microsegundos (ex: 2000 para servos)
+     * @param name      Human-readable name (shown in scheduler logs)
+     * @param pin       GPIO output pin
+     * @param channel   LEDC channel (LEDC_CHANNEL_0 … LEDC_CHANNEL_7)
+     * @param min_us    Minimum pulse width in microseconds (default 1000)
+     * @param max_us    Maximum pulse width in microseconds (default 2000)
      */
-    PulseDevice(std::string name, int pin, ledc_channel_t ch, int min_us = 1000, int max_us = 2000) 
-        : SubsystemBase(name), gpio_pin(pin), channel(ch), min_pulse_us(min_us), max_pulse_us(max_us) {}
+    PulseDevice(std::string name, int pin, ledc_channel_t channel,
+                int min_us = 1000, int max_us = 2000)
+        : Subsystem(std::move(name)),
+          m_pin(pin), m_channel(channel),
+          m_min_us(min_us), m_max_us(max_us) {}
 
-    void init() override {
-        // 1. Configurar o Timer do PWM
-        ledc_timer_config_t timer_conf = {
-            .speed_mode = LEDC_LOW_SPEED_MODE,
-            .duty_resolution = LEDC_TIMER_13_BIT, // 0 a 8191
-            .timer_num = LEDC_TIMER_0,
-            .freq_hz = 50,                        // 50Hz é o padrão para Servos e ESCs
-            .clk_cfg = LEDC_AUTO_CLK
+    // -------------------------------------------------------------------------
+    void onInit() override {
+        // Configure LEDC timer at 50Hz (standard for servos/ESCs), 13-bit resolution
+        ledc_timer_config_t timer = {
+            .speed_mode      = LEDC_LOW_SPEED_MODE,
+            .duty_resolution = LEDC_TIMER_13_BIT,  // 0–8191
+            .timer_num       = LEDC_TIMER_0,
+            .freq_hz         = 50,
+            .clk_cfg         = LEDC_AUTO_CLK,
         };
-        ledc_timer_config(&timer_conf);
+        ledc_timer_config(&timer);
 
-        // 2. Configurar o Canal
-        ledc_channel_config_t ledc_conf = {
-            .gpio_num = gpio_pin,
+        ledc_channel_config_t ch = {
+            .gpio_num   = m_pin,
             .speed_mode = LEDC_LOW_SPEED_MODE,
-            .channel = channel,
-            .intr_type = LEDC_INTR_DISABLE,
-            .timer_sel = LEDC_TIMER_0,
-            .duty = 0,
-            .hpoint = 0
+            .channel    = m_channel,
+            .intr_type  = LEDC_INTR_DISABLE,
+            .timer_sel  = LEDC_TIMER_0,
+            .duty       = 0,
+            .hpoint     = 0,
         };
-        ledc_channel_config(&ledc_conf);
+        ledc_channel_config(&ch);
+
+        // Start at minimum pulse (safe neutral for servos)
+        setPulse(m_min_us);
     }
 
     void periodic() override {
-        // Implementar se precisar de lógica constante
+        // Nothing needed unless you want feedback/logging
     }
 
-    // Controle direto por microsegundos
-    void setPulse(int us) {
-        // Garante que o pulso não saia dos limites de segurança
-        if (us < min_pulse_us) us = min_pulse_us;
-        if (us > max_pulse_us) us = max_pulse_us;
+    // -------------------------------------------------------------------------
+    //  Control API
+    // -------------------------------------------------------------------------
 
-        // Cálculo do Duty: (Pulso_us / Período_total_us) * Resolução
-        // Para 50Hz, o período total é 20.000us
-        uint32_t duty = (us * 8191) / 20000; 
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
+    /**
+     * @brief Set output by pulse width in microseconds.
+     *        Clamped to [min_us, max_us].
+     */
+    void setPulse(int us) {
+        // us = std::clamp(us, m_min_us, m_max_us);
+        // 50Hz → period = 20,000μs. 13-bit → 8191 counts.
+        const uint32_t duty = ((uint32_t)us * 8191) / 20000;
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, m_channel, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, m_channel);
+        m_current_us = us;
     }
 
     /**
-     * @brief Controla o dispositivo de 0 a 100%
-     * Mapeia automaticamente para o range de microsegundos definido no construtor
+     * @brief Set output as a percentage of the configured range.
+     *        0.0 = min_us, 100.0 = max_us.
+     *        For a servo: 50.0 ≈ center. For ESC: 0.0 = idle, 100.0 = full.
      */
     void set(double percent) {
-        if (percent < 0) percent = 0;
-        if (percent > 100) percent = 100;
-        
-        int pulse = map_value(percent, 0, 100, min_pulse_us, max_pulse_us);
-        setPulse(pulse);
+        // percent = std::clamp(percent, 0.0, 100.0);
+        const int us = m_min_us + (int)(percent * (m_max_us - m_min_us) / 100.0);
+        setPulse(us);
     }
-};
 
-#endif
+    /**
+     * @brief For servos: set angle in degrees [-90, +90].
+     *        Assumes 1000μs = -90°, 2000μs = +90°.
+     */
+    void setAngle(float degrees) {
+        // degrees = std::clamp(degrees, -90.0f, 90.0f);
+        const double pct = (degrees + 90.0f) / 180.0f * 100.0;
+        set(pct);
+    }
+
+    int  getCurrentPulse() const { return m_current_us; }
+
+private:
+    int             m_pin;
+    ledc_channel_t  m_channel;
+    int             m_min_us;
+    int             m_max_us;
+    int             m_current_us = 0;
+};

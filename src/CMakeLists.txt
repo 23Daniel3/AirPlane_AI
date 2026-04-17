@@ -1,6 +1,17 @@
 # src/CMakeLists.txt
 
-# O "." refere-se à própria pasta src
-# Se a pasta 'lib' está dentro de 'src', o caminho é "lib"
-idf_component_register(SRCS "main.cpp"
-                    INCLUDE_DIRS "." "lib")
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "lib/CommandScheduler.cpp"
+        "lib/TelemetryManager.cpp"
+        "AirPlaneContainer.cpp"
+        # Quando você criar as pastas de comandos e subsistemas, 
+        # lembre-se de adicionar os .cpp aqui embaixo:
+        
+    INCLUDE_DIRS 
+        "." 
+        "lib"   # <--- ESSA LINHA resolve o erro do "CommandScheduler.hpp"
+        # "subsystems" # Adicione quando criar a pasta
+        # "commands"   # Adicione quando criar a pasta
+)
