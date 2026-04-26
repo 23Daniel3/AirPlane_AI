@@ -1,155 +1,106 @@
-// =============================================================================
-//  main.cpp — FreeRTOS Dual-Core Entry Point
-//
-//  CORE ALLOCATION:
-//    Core 0 → commsTask  (WiFi AP, TCP server, TX telemetry, RX commands)
-//    Core 1 → controlTask (CommandScheduler @ 100Hz — NEVER BLOCKS)
-//
-//  PRIORITY HIERARCHY (higher number = higher priority in FreeRTOS):
-//    controlTask  → priority 5  (real-time control, must not miss deadlines)
-//    commsTask    → priority 3  (network I/O, can tolerate jitter)
-//
-//  NOTES ON FREERTOS + ESP32-S3:
-//    - vTaskDelayUntil() gives precise 100Hz timing without drift.
-//    - The comms task uses non-blocking recv (settimeout) so it never
-//      stalls the scheduler — even a broken socket won't freeze the plane.
-//    - app_main itself is deleted after spawning tasks to reclaim its stack.
-// =============================================================================
+/**
+ * @file main.cpp
+ * @brief AirPlane FCS + WLOG Telemetry — ESP-IDF style, modo Access Point
+ *
+ * CORE ALLOCATION:
+ *   Core 0 → TelemetryTask  (AP Wi-Fi + UDP broadcast a 50 Hz)
+ *   Core 1 → ControlTask    (CommandScheduler a 100 Hz + LOG_OUTPUT)
+ *
+ * TOPOLOGIA DE REDE:
+ *   ESP32 cria a rede Wi-Fi "AirPlane_FCS".
+ *   PC conecta nessa rede e roda wlog_bridge.py.
+ *   AdvantageScope conecta ao NT4 server em 127.0.0.1.
+ *
+ * COMO USAR:
+ *   1. Grave este firmware no ESP32-S3.
+ *   2. No PC: conecte ao Wi-Fi "AirPlane_FCS" (senha: robotics1234)
+ *   3. No PC: python wlog_bridge.py
+ *   4. No AdvantageScope: File > Connect to Robot > address = 127.0.0.1
+ */
 
 #include <Arduino.h>
-#include <WiFi.h>
 #include "nvs_flash.h"
+#include "esp_log.h"
+
+#include "Logger.hpp"
+#include "TelemetryTask.hpp"
 #include "CommandScheduler.hpp"
-#include "TelemetryManager.hpp"
-#include "Protocol.hpp"
 #include "AirPlaneContainer.hpp"
 
-// =============================================================================
-//  Configuration — edit these to match your setup
-// =============================================================================
-static constexpr char     WIFI_SSID[]       = "AirPlane_Network";
-static constexpr char     WIFI_PASSWORD[]   = "airplane123";
-static constexpr uint16_t TCP_PORT          = 8080;
-static constexpr uint32_t CONTROL_FREQ_HZ   = 100;  // Control loop: 100Hz (10ms)
-static constexpr uint32_t TELEMETRY_FREQ_HZ = 50;   // Telemetry TX: 50Hz (20ms)
+static const char* TAG = "Main";
 
-// =============================================================================
-//  Globals
-// =============================================================================
+// ─── Configuração do Access Point ───────────────────────────────────────────
+static const TelemetryConfig TELEM_CFG = {
+    /* apSsid        */ "AirPlane_FCS",
+    /* apPassword    */ "robotics1234",   // mín. 8 chars; use "" para rede aberta
+    /* apChannel     */ 6,               // canal 1, 6 ou 11 (sem sobreposição)
+    /* apMaxClients  */ 4,
+    /* udpPort       */ 5800,
+    /* rateHz        */ 50,              // 50 Hz de telemetria
+    /* fallbackSerial*/ true,
+    /* coreID        */ 0,               // PRO_CPU: Wi-Fi + telemetria
+    /* priority      */ 3,
+    /* stackSize     */ 10240            // 10 KB — WiFi precisa de espaço
+};
+
+static constexpr uint32_t CONTROL_FREQ_HZ = 100; // Loop de controle a 100 Hz
+
+// ─── Globais ─────────────────────────────────────────────────────────────────
 static AirPlaneContainer* g_container = nullptr;
 
-// =============================================================================
-//  TASK: Control Loop — Core 1, Priority 5
-//
-//  This task OWNS the CommandScheduler. It runs exactly every 10ms using
-//  vTaskDelayUntil, which compensates for execution time automatically.
-//  Keep periodic() methods non-blocking — no delays, no waits.
-// =============================================================================
+// ─── Task de controle (Core 1, 100 Hz) ───────────────────────────────────────
 static void controlTask(void* /*pvParameters*/) {
-    const TickType_t xPeriod       = pdMS_TO_TICKS(1000 / CONTROL_FREQ_HZ);
-    TickType_t       xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xPeriod    = pdMS_TO_TICKS(1000 / CONTROL_FREQ_HZ);
+    TickType_t       xLastWake  = xTaskGetTickCount();
 
-    Serial.println("[ControlTask] Starting at 100Hz on Core 1.");
+    ESP_LOGI(TAG, "ControlTask iniciada @ %u Hz no Core 1", CONTROL_FREQ_HZ);
 
     while (true) {
-        const uint32_t t_start_us = micros();
+        const uint32_t t0 = micros();
 
-        // ---- Run the entire Command-Based loop ----
+        // ── 1. Escalonador de subsistemas ─────────────────────────────────
         CommandScheduler::getInstance().run();
 
-        // ---- Log loop execution time for diagnostics ----
-        const uint32_t loop_us = micros() - t_start_us;
-        TelemetryManager::getInstance().setField(Protocol::FIELD_LOOP_TIME_US,
-                                                 static_cast<float>(loop_us));
+        // ── 2. Telemetria de sistema ──────────────────────────────────────
+        const uint32_t loopUs = micros() - t0;
 
-        // ---- Precise timing: sleep until next period ----
-        // vTaskDelayUntil adjusts for execution time — no drift.
-        vTaskDelayUntil(&xLastWakeTime, xPeriod);
+        LOG_OUTPUT("System/LoopTimeUs",  (int64_t)loopUs);
+        LOG_OUTPUT("System/UptimeMs",    (int64_t)millis());
+        LOG_OUTPUT("System/FreeHeap",    (int64_t)esp_get_free_heap_size());
+        LOG_OUTPUT("System/CoreID",      (int64_t)xPortGetCoreID());
+
+        // ── 3. Telemetria da rede ─────────────────────────────────────────
+        auto stats = TelemetryTask::getInstance().getStats();
+        LOG_OUTPUT("Telemetry/PacketsSent",     (int64_t)stats.packetsSent);
+        LOG_OUTPUT("Telemetry/PacketsDropped",  (int64_t)stats.packetsDropped);
+        LOG_OUTPUT("Telemetry/LastPacketBytes", (int64_t)stats.lastPacketBytes);
+        LOG_OUTPUT("Telemetry/PeakPacketBytes", (int64_t)stats.peakPacketBytes);
+        LOG_OUTPUT("Telemetry/ClientsOnAP",     (int64_t)TelemetryTask::getInstance().clientCount());
+
+        // ── 4. Exemplo: dados do AirPlaneContainer ────────────────────────
+        // (descomente e adapte conforme sua API de subsistemas)
+        // LOG_OUTPUT("Attitude/RollDeg",  g_container->getIMU().getRoll());
+        // LOG_OUTPUT("Attitude/PitchDeg", g_container->getIMU().getPitch());
+        // LOG_OUTPUT("Attitude/YawDeg",   g_container->getIMU().getYaw());
+        // LOG_OUTPUT("Motor/Throttle",    g_container->getMotors().getThrottle());
+
+        // ── 5. Timing preciso ─────────────────────────────────────────────
+        vTaskDelayUntil(&xLastWake, xPeriod);
     }
 }
 
-// =============================================================================
-//  TASK: Communications — Core 0, Priority 3
-//
-//  Manages the WiFi AP and TCP server. Handles client connect/disconnect
-//  gracefully. Never holds any lock for more than a few microseconds.
-// =============================================================================
-static void commsTask(void* /*pvParameters*/) {
-    // ---- Start WiFi Access Point ----
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(WIFI_SSID, WIFI_PASSWORD);
-
-    Serial.printf("[CommsTask] AP ready. SSID: '%s'  IP: %s\n",
-                  WIFI_SSID, WiFi.softAPIP().toString().c_str());
-
-    WiFiServer server(TCP_PORT);
-    server.begin();
-
-    static uint8_t tx_buf[256];
-    static uint8_t rx_buf[256];
-
-    const TickType_t xTelemetryPeriod = pdMS_TO_TICKS(1000 / TELEMETRY_FREQ_HZ);
-    TickType_t       xLastTelemetry   = xTaskGetTickCount();
-
-    while (true) {
-        WiFiClient client = server.available();
-
-        if (!client) {
-            // No client yet — poll again soon
-            vTaskDelay(pdMS_TO_TICKS(50));
-            continue;
-        }
-
-        Serial.printf("[CommsTask] Ground station connected from %s\n",
-                      client.remoteIP().toString().c_str());
-
-        client.setNoDelay(true); // Disable Nagle — we want low latency
-        client.setTimeout(5);   // 5ms socket timeout (non-blocking reads)
-
-        while (client.connected()) {
-            // ---- Receive incoming commands from dashboard ----
-            const int available = client.available();
-            if (available > 0) {
-                const int to_read = (available > (int)sizeof(rx_buf))
-                                    ? (int)sizeof(rx_buf)
-                                    : available;
-                const size_t read = client.read(rx_buf, to_read);
-                TelemetryManager::getInstance().feedBytes(rx_buf, read);
-            }
-
-            // ---- Send telemetry at configured rate ----
-            if ((xTaskGetTickCount() - xLastTelemetry) >= xTelemetryPeriod) {
-                xLastTelemetry = xTaskGetTickCount();
-
-                const size_t pkt_len = TelemetryManager::getInstance()
-                                       .buildPacket(tx_buf, sizeof(tx_buf));
-                if (pkt_len > 0) {
-                    client.write(tx_buf, pkt_len);
-                }
-            }
-
-            // Yield to scheduler; 2ms → effectively 500Hz polling
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-
-        Serial.println("[CommsTask] Ground station disconnected.");
-        client.stop();
-    }
-}
-
-// =============================================================================
-//  Entry Point
-// =============================================================================
+// ─── Entry point (Arduino-as-component / ESP-IDF) ────────────────────────────
 extern "C" void app_main() {
+    // 1. Inicialização do runtime Arduino
     initArduino();
     Serial.begin(115200);
-    vTaskDelay(pdMS_TO_TICKS(2000)); // Wait for serial monitor
+    vTaskDelay(pdMS_TO_TICKS(500));
 
-    Serial.println("\n=======================================");
-    Serial.println("  AirPlane FCS — Booting");
-    Serial.println("=======================================");
+    ESP_LOGI(TAG, "============================================");
+    ESP_LOGI(TAG, "  AirPlane FCS + WLOG — Booting");
+    ESP_LOGI(TAG, "============================================");
 
-    // ---- NVS (required for WiFi) ----
+    // 2. NVS — necessário para o stack Wi-Fi
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES ||
         nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -158,41 +109,34 @@ extern "C" void app_main() {
     }
     ESP_ERROR_CHECK(nvs_ret);
 
-    // ---- Instantiate robot container (registers all subsystems) ----
-    // Subsystem constructors auto-register with CommandScheduler here.
+    // 3. Subsistemas de voo
     g_container = new AirPlaneContainer();
     g_container->configure();
-
-    // ---- Initialize all hardware (onInit() on each subsystem) ----
     CommandScheduler::getInstance().initAllSubsystems();
 
-    Serial.printf("[Main] %zu subsystem(s) registered.\n",
-                  CommandScheduler::getInstance().getSubsystemCount());
+    ESP_LOGI(TAG, "%zu subsistema(s) registrado(s).",
+             CommandScheduler::getInstance().getSubsystemCount());
 
-    // ---- Create FreeRTOS tasks ----
-    // Core 0: Comms (lower priority — can tolerate jitter)
-    xTaskCreatePinnedToCore(
-        commsTask, "CommsTask",
-        /*stackDepth=*/10240,
-        /*pvParams=*/nullptr,
-        /*priority=*/3,
-        /*handle=*/nullptr,
-        /*core=*/0
+    // 4. Telemetria WLOG no Core 0 (sobe o AP internamente)
+    bool telemOk = TelemetryTask::getInstance().begin(TELEM_CFG);
+    ESP_LOGI(TAG, "TelemetryTask: %s  |  AP IP: %s",
+             telemOk ? "OK" : "FALHOU",
+             TelemetryTask::getInstance().apIP().c_str());
+
+    // 5. Task de controle no Core 1
+    BaseType_t ctrlOk = xTaskCreatePinnedToCore(
+        controlTask,
+        "ControlTask",
+        8192,
+        nullptr,
+        5,       // prioridade alta (> TelemetryTask)
+        nullptr,
+        1        // APP_CPU
     );
+    ESP_LOGI(TAG, "ControlTask: %s", ctrlOk == pdPASS ? "OK" : "FALHOU");
 
-    // Core 1: Control loop (high priority — must be deterministic)
-    xTaskCreatePinnedToCore(
-        controlTask, "ControlTask",
-        /*stackDepth=*/8192,
-        /*pvParams=*/nullptr,
-        /*priority=*/5,
-        /*handle=*/nullptr,
-        /*core=*/1
-    );
+    ESP_LOGI(TAG, "Sistema em execução. Conecte ao Wi-Fi '%s'.", TELEM_CFG.apSsid);
 
-    Serial.println("[Main] Tasks created. System running.");
-    Serial.println("[Main] Connect dashboard to WiFi: " + String(WIFI_SSID));
-
-    // ---- Delete app_main task to reclaim its stack ----
+    // 6. Libera a task inicial (app_main não pode bloquear indefinidamente)
     vTaskDelete(nullptr);
 }
