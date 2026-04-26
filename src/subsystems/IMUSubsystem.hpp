@@ -67,16 +67,31 @@ public:
                                      event.un.rotationVector.k, 
                                      r, p, y);
 
-                    // Ajuste de eixos para o seu avião
+                    // Ajuste de eixos para o seu avião (em GRAUS)
                     m_roll  = y;   
                     m_pitch = p; 
                     m_yaw   = r;  
 
-                    // ENVIANDO PARA O NOVO LOGGER
-                    // O AdvantageScope vai criar uma pasta "IMU" com esses 3 valores
+                    // Logs individuais numéricos (opcional, pode manter para ver em gráficos de linha)
                     LOG_OUTPUT("IMU/Roll",  m_roll);
                     LOG_OUTPUT("IMU/Pitch", m_pitch);
                     LOG_OUTPUT("IMU/Yaw",   m_yaw);
+
+                    // ════════════════════════════════════════════════════════════════
+                    //  NOVO: Criando e logando o Pose3d para visualização 3D
+                    // ════════════════════════════════════════════════════════════════
+                    
+                    // Translações: X=0, Y=0, Z=0
+                    // Rotações: Convertendo os seus ângulos de graus de volta para radianos
+                    WPose3d robotPose = WPose3d_rpy(
+                        1.0, 0.0, 0.2, 
+                        m_roll  * (M_PI / 180.0), 
+                        m_pitch * (M_PI / 180.0), 
+                        m_yaw   * (M_PI / 180.0)
+                    );
+
+                    // Envia para o AdvantageScope (aparecerá na aba 3D Field)
+                    LOG_OUTPUT("Robot/Pose3d", robotPose);
                 }
             }
         }
